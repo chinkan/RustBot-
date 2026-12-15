@@ -21,10 +21,16 @@ use crate::llm::{ChatMessage, FunctionDefinition, ToolDefinition};
 /// Name of the meta-tool the model can call to load more tools.
 pub const SEARCH_TOOLS_NAME: &str = "search_tools";
 
+/// Gate-required tools, selected before core/pinned/retrieved and exempt
+/// from the pinned cap: `search_tools` is the escape hatch, and
+/// `invoke_agent` is demanded by the work-verification gate, so no routed
+/// set (primary or fallback reroute) may omit it when the catalog has it.
+pub const REQUIRED_TOOLS: &[&str] = &[SEARCH_TOOLS_NAME, "invoke_agent"];
+
 /// Tools that are always resident when routing is active. Deliberately small
 /// and general: file access, command execution, memory, skills, and plans.
-/// Large or specialised schemas (scheduling, delegation, soul editing, MCP)
-/// are retrieved on demand instead.
+/// Large or specialised schemas (scheduling, soul editing, MCP) are
+/// retrieved on demand instead.
 pub const CORE_TOOLS: &[&str] = &[
     SEARCH_TOOLS_NAME,
     "read_file",
@@ -180,13 +186,20 @@ pub fn route_tools(
         }
     };
 
-    // 1. Resident core (search_tools first so the escape hatch is obvious).
+    // 1. Gate-required tools first (search_tools escape hatch, then
+    //    invoke_agent for the verification gate), exempt from the pinned
+    //    cap and retrieval budget. Then resident core.
     push(
         &search_tools_definition(),
         &mut selected,
         &mut selected_names,
         &mut used_tokens,
     );
+    for name in REQUIRED_TOOLS.iter().skip(1) {
+        if let Some(tool) = all.iter().find(|t| &t.function.name == name) {
+            push(tool, &mut selected, &mut selected_names, &mut used_tokens);
+        }
+    }
     for name in CORE_TOOLS.iter().skip(1) {
         if let Some(tool) = all.iter().find(|t| &t.function.name == name) {
             push(tool, &mut selected, &mut selected_names, &mut used_tokens);
@@ -624,6 +637,43 @@ mod tests {
         assert!(q.contains("calendar"));
         assert!(!q.contains("everything"));
     }
+    #[test]
+    fn required_tools_survive_pinned_cap_and_fallback_reroute() {
+        // >16 pinned tools ahead of invoke_agent in catalog order must not
+        // evict the gate-required tool (or search_tools).
+        let mut catalog = synthetic_catalog();
+        catalog.push(tool(
+            "invoke_agent",
+            "Invoke a specialist agent such as verifier",
+        ));
+        let pinned: HashSet<String> = (0..40)
+            .map(|i| format!("mcp_misc_server_tool_{i}"))
+            .collect();
+        let routed = route_tools(&catalog, "check schedule jobs", 49_152, &pinned);
+        assert!(routed.routed);
+        assert!(names(&routed).contains(&SEARCH_TOOLS_NAME));
+        assert!(names(&routed).contains(&"invoke_agent"));
+
+        // Fallback reroute: full set prepared for a large primary, then
+        // re-routed for a small candidate with only transcript tools pinned
+        // (invoke_agent not yet called) must still retain it.
+        let primary = route_tools(&catalog, "check schedule jobs", 512_000, &HashSet::new());
+        assert!(!primary.routed);
+        let fallback = route_tools(
+            &primary.tools,
+            "check schedule jobs",
+            49_152,
+            &HashSet::new(),
+        );
+        assert!(fallback.routed);
+        assert!(names(&fallback).contains(&SEARCH_TOOLS_NAME));
+        assert!(names(&fallback).contains(&"invoke_agent"));
+
+        // Rerouting an already-routed set to an even smaller window too.
+        let smaller = route_tools(&routed.tools, "check schedule jobs", 16_384, &pinned);
+        assert!(names(&smaller).contains(&"invoke_agent"));
+    }
+
     #[test]
     fn pinned_invoke_agent_survives_routing_for_verification_gate() {
         let mut catalog = synthetic_catalog();

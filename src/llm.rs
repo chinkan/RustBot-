@@ -1088,12 +1088,15 @@ impl LlmClient {
             // no-op when everything fits. Tools already called in the
             // transcript stay pinned.
             let cand_window = self.registry.effective_context_window(cand);
-            let pinned: std::collections::HashSet<String> = messages
+            let mut pinned: std::collections::HashSet<String> = messages
                 .iter()
                 .filter_map(|m| m.tool_calls.as_ref())
                 .flatten()
                 .map(|c| c.function.name.clone())
                 .collect();
+            // Gate-required: verification may demand invoke_agent even
+            // though it has not been called yet in the transcript.
+            pinned.insert("invoke_agent".to_string());
             let routed = crate::tool_router::route_tools(
                 tools,
                 &crate::tool_router::query_from_messages(messages),
