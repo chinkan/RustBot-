@@ -219,6 +219,60 @@ pub enum FallbackEditOutcome {
     },
 }
 
+/// True for a bare resume/continue instruction.
+pub fn is_resume_phrase(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！'])
+        .to_lowercase();
+    matches!(
+        t.as_str(),
+        "resume" | "continue" | "keep going" | "go on" | "繼續" | "继续" | "再嚟" | "接住做"
+    )
+}
+
+/// If the user says resume after a max-iterations stop, build an explicit
+/// continuation instruction naming the previous task, so a small model does
+/// not ask for clarification or restart discovery.
+pub fn resume_instruction(history: &[ChatMessage], incoming_text: &str) -> Option<String> {
+    if !is_resume_phrase(incoming_text) {
+        return None;
+    }
+    let cap_idx = history.iter().rposition(|m| {
+        m.role == "assistant"
+            && m.content
+                .as_ref()
+                .map(|c| {
+                    let t = c.as_text();
+                    t.contains("maximum number of tool call iterations")
+                        || t.contains("Reached max iterations")
+                })
+                .unwrap_or(false)
+    })?;
+    let task = history[..cap_idx]
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == "user"
+                && !is_resume_phrase(&m.content.as_ref().map(|c| c.as_text()).unwrap_or_default())
+        })
+        .and_then(|m| m.content.as_ref().map(|c| c.as_text()))?;
+    let checkpoint = history
+        .iter()
+        .rev()
+        .find(|m| {
+            m.content
+                .as_ref()
+                .map(|c| c.as_text().contains("[CHECKPOINT]"))
+                .unwrap_or(false)
+        })
+        .and_then(|m| m.content.as_ref().map(|c| c.as_text()))
+        .unwrap_or_default();
+    Some(format!(
+        "[System] The user said resume after the previous run hit its iteration cap. Continue this task: {task}\n{checkpoint}\nUse the checkpoint draft/evidence above. Do not ask for clarification and do not restart discovery from scratch; re-check only what is missing, then give the final answer."
+    ))
+}
+
 /// The core agent that processes messages through LLM + tools.
 /// Platform-agnostic — receives IncomingMessage, returns response text.
 pub struct Agent {
@@ -1393,6 +1447,13 @@ impl Agent {
             .add_incoming(incoming, &self.config, supports_vision)
             .await?;
 
+        // Resume after a cap stop: name the previous task explicitly
+        // (in-memory only; persisted row stays the user's bare "resume").
+        let combined_text = match resume_instruction(cmgr.messages(), &incoming.text) {
+            Some(instruction) => format!("{combined_text}\n\n{instruction}"),
+            None => combined_text,
+        };
+
         // Build user message content — same text that add_incoming persisted
         // (user text + attachment/OCR), plus vision image parts when present.
         let user_msg_content = if image_parts.is_empty() {
@@ -1546,6 +1607,13 @@ impl Agent {
             stream_token_tx,
             session_key: Some(crate::agent::session_key(bot_id, user_id)),
             recovery_nudge: None,
+            // Interactive turns auto-continue up to 2 extra segments with
+            // progress checks; scheduled runs already auto-resume externally.
+            auto_continue_segments: if incoming.schedule_id.is_none() && background_id.is_none() {
+                2
+            } else {
+                0
+            },
         };
 
         // §7.5: main loop can peer-invoke (depth/cycle + via attribution).
@@ -1774,16 +1842,25 @@ impl Agent {
                     },
                     &container,
                 );
-                (
-                    crate::scheduler::checkpoint::max_iterations_user_text(
-                        accounting.used,
-                        accounting.remaining,
-                        accounting.cap,
-                    ),
-                    RunStop::MaxIterations,
-                    transcript,
-                    None,
-                )
+                let cap_text = crate::scheduler::checkpoint::max_iterations_user_text(
+                    accounting.used,
+                    accounting.remaining,
+                    accounting.cap,
+                );
+                // Interactive: surface the best draft already produced (and
+                // persist it via history) instead of only a generic cap
+                // message, so "resume" later still has the findings.
+                let text = if incoming.schedule_id.is_none() {
+                    match crate::loop_runner::best_draft(&container.messages_snapshot()) {
+                        Some(draft) => format!(
+                            "{draft}\n\n[Stopped at the iteration cap before final verification. Say resume to continue from here.]"
+                        ),
+                        None => cap_text,
+                    }
+                } else {
+                    cap_text
+                };
+                (text, RunStop::MaxIterations, transcript, None)
             }
             Err(e) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
@@ -1811,6 +1888,25 @@ impl Agent {
         // persist this turn onto the interactive conversation (ADR-0059).
         // A background job's final row is written by the runner after CAS.
         if incoming.schedule_id.is_none() && background_id.is_none() {
+            if stop == RunStop::MaxIterations {
+                // Persist findings/checkpoint into conversation history:
+                // tool traffic is not saved, so without this a later
+                // "resume" sees only chat turns + the cap failure and
+                // re-derives everything (2026-12-15 resume trace).
+                let checkpoint = ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(MessageContent::from_text(format!(
+                        "[CHECKPOINT]\n{}",
+                        crate::loop_runner::checkpoint_summary(&container.messages_snapshot(), 0,)
+                    ))),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                };
+                self.memory
+                    .save_message(&conversation_id, &checkpoint)
+                    .await?;
+            }
             let save_msg = ChatMessage {
                 role: "assistant".to_string(),
                 content: Some(MessageContent::from_text(text.clone())),
@@ -1947,6 +2043,7 @@ impl Agent {
             stream_token_tx,
             session_key: Some(crate::agent::session_key(bot_id, user_id)),
             recovery_nudge: None,
+            auto_continue_segments: 0,
         };
 
         // Continue path does not peer-invoke special tools beyond the registry;
@@ -3179,6 +3276,7 @@ impl Agent {
                     &delivery.user_id,
                 )),
                 recovery_nudge: None,
+                auto_continue_segments: 0,
             };
 
             let loop_runner = crate::loop_runner::AgenticLoop::new(
@@ -4770,5 +4868,25 @@ mod tests {
                 .contains_key(&session_key("bot_b", "user1")),
             "bot_b session must still be registered"
         );
+    }
+    #[test]
+    fn resume_after_cap_names_previous_task_and_checkpoint() {
+        let msg = |role: &str, text: &str| ChatMessage {
+            role: role.to_string(),
+            content: Some(MessageContent::from_text(text.to_string())),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let history = vec![
+            msg("user", "can you help me to check last night schedule jobs?"),
+            msg("system", "[CHECKPOINT]\nTools already used: execute_command×20. Best draft: jobs failed ollama context."),
+            msg("assistant", "I've reached the maximum number of tool call iterations (used 30 / remaining 0 / cap 30)."),
+        ];
+        let instruction = resume_instruction(&history, "resume").expect("resume instruction");
+        assert!(instruction.contains("check last night schedule jobs"));
+        assert!(instruction.contains("jobs failed ollama context"));
+        assert!(instruction.contains("Do not ask for clarification"));
+        assert!(resume_instruction(&history, "what is the weather").is_none());
     }
 }

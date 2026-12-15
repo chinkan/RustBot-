@@ -1111,8 +1111,18 @@ impl LlmClient {
                 );
             }
             let cand_tools = routed.tools;
+            // Re-budget messages for the candidate window too, counting
+            // routed schema tokens + output reserve; the request was
+            // prepared against the primary model's (possibly far larger)
+            // window, and compaction must not assume that space exists.
+            let message_budget = cand_window
+                .saturating_sub(routed.sent_schema_tokens)
+                .saturating_sub(4096)
+                .max(cand_window / 2);
+            let cand_messages =
+                crate::agent_prompt::prepare_messages_for_llm(messages, message_budget).messages;
             let (req_messages, req_tools): (Vec<ChatMessage>, Vec<ToolDefinition>) = if tool_weak {
-                match shape_primary_ollama_payload(messages, &cand_tools) {
+                match shape_primary_ollama_payload(&cand_messages, &cand_tools) {
                     Ok((mut msgs, tls)) => {
                         reattach_vision_if_dropped(messages, &mut msgs);
                         (msgs, tls)
@@ -1127,7 +1137,7 @@ impl LlmClient {
                     }
                 }
             } else {
-                (messages.to_vec(), cand_tools)
+                (cand_messages, cand_tools)
             };
             tracing::warn!(
                 "Fallback: {} failed ({:#}) → trying {}",

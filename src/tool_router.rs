@@ -624,4 +624,16 @@ mod tests {
         assert!(q.contains("calendar"));
         assert!(!q.contains("everything"));
     }
+    #[test]
+    fn pinned_invoke_agent_survives_routing_for_verification_gate() {
+        let mut catalog = synthetic_catalog();
+        catalog.push(tool(
+            "invoke_agent",
+            "Invoke a specialist agent such as verifier",
+        ));
+        let pinned: HashSet<String> = ["invoke_agent".to_string()].into_iter().collect();
+        let routed = route_tools(&catalog, "check schedule jobs", 49_152, &pinned);
+        assert!(routed.routed);
+        assert!(names(&routed).contains(&"invoke_agent"));
+    }
 }
