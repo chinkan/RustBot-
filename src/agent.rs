@@ -1528,6 +1528,9 @@ impl Agent {
         // not boot-frozen `registry.default_qualified_model()` via `llm.chat()`.
         // Sticky `Some` unchanged (ADR-0033). `current_model` already read above.
         let primary_model = resolve_primary_loop_model(loop_model.as_deref(), &current_model);
+        // Budget/compaction/tool-routing must use the loop model's own
+        // window, not the Active model's, when a persona pins a model.
+        let context_window = self.registry.effective_context_window(&primary_model);
         let ld = self.config.loop_detection_config();
         let loop_config = crate::loop_runner::LoopConfig {
             max_iterations: self.config.max_iterations(),
@@ -1904,8 +1907,10 @@ impl Agent {
             )
         };
         let current_model = self.current_model.read().await.clone();
-        let context_window = self.registry.effective_context_window(&current_model);
         let primary_model = resolve_primary_loop_model(loop_model.as_deref(), &current_model);
+        // Budget/compaction/tool-routing must use the loop model's own
+        // window, not the Active model's, when a persona pins a model.
+        let context_window = self.registry.effective_context_window(&primary_model);
         let ld = self.config.loop_detection_config();
         let ls_project = self
             .config

@@ -1082,8 +1082,37 @@ impl LlmClient {
             // Same work first: keep tools and guarantee a plain user message
             // (primary Ollama shaping). Rewrite+omit is one recovery after
             // keep-tools fails with no-user-query (or no tool interface).
+            // Tool RAG: a fallback model may have a far smaller window than
+            // the primary the request was prepared for (e.g. local Ollama).
+            // Re-route the tool set against the candidate's own window;
+            // no-op when everything fits. Tools already called in the
+            // transcript stay pinned.
+            let cand_window = self.registry.effective_context_window(cand);
+            let pinned: std::collections::HashSet<String> = messages
+                .iter()
+                .filter_map(|m| m.tool_calls.as_ref())
+                .flatten()
+                .map(|c| c.function.name.clone())
+                .collect();
+            let routed = crate::tool_router::route_tools(
+                tools,
+                &crate::tool_router::query_from_messages(messages),
+                cand_window,
+                &pinned,
+            );
+            if routed.routed {
+                tracing::info!(
+                    sent_tools = routed.tools.len(),
+                    total_tools = routed.total_tools,
+                    sent_schema_tokens = routed.sent_schema_tokens,
+                    total_schema_tokens = routed.total_schema_tokens,
+                    context_window = cand_window,
+                    "Tool RAG: routed tool set for fallback model {cand}"
+                );
+            }
+            let cand_tools = routed.tools;
             let (req_messages, req_tools): (Vec<ChatMessage>, Vec<ToolDefinition>) = if tool_weak {
-                match shape_primary_ollama_payload(messages, tools) {
+                match shape_primary_ollama_payload(messages, &cand_tools) {
                     Ok((mut msgs, tls)) => {
                         reattach_vision_if_dropped(messages, &mut msgs);
                         (msgs, tls)
@@ -1098,7 +1127,7 @@ impl LlmClient {
                     }
                 }
             } else {
-                (messages.to_vec(), tools.to_vec())
+                (messages.to_vec(), cand_tools)
             };
             tracing::warn!(
                 "Fallback: {} failed ({:#}) → trying {}",

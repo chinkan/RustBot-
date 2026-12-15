@@ -329,6 +329,11 @@ impl<'a> AgenticLoop<'a> {
             self.config.loop_detection_enabled,
         );
         let mut loop_recovery_count = 0u32;
+        // Tool RAG state: tools called or explicitly loaded via search_tools
+        // stay resident for the rest of this run (sticky), and the latest
+        // full (whitelist-filtered) catalog backs search_tools lookups.
+        let mut pinned_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut tool_catalog: Vec<crate::llm::ToolDefinition>;
         const MAX_LOOP_RECOVERIES: u32 = 2;
         // ADR-0045 (B): consecutive empty-progress / no-FinalResponse streak.
         // Reuses agent.loop_detection.threshold (default 3) when enabled.
@@ -360,13 +365,34 @@ impl<'a> AgenticLoop<'a> {
             let mut all = self.tools.all_definitions();
             all.extend(self.mcp.tool_definitions());
             let all = crate::llm::dedupe_tool_definitions_keep_first(all);
-            let tool_defs = if let Some(ref whitelist) = self.config.allowed_tools {
+            let catalog = if let Some(ref whitelist) = self.config.allowed_tools {
                 all.into_iter()
                     .filter(|d| whitelist.contains(&d.function.name))
-                    .collect()
+                    .collect::<Vec<_>>()
             } else {
                 all
             };
+            tool_catalog = catalog.clone();
+            // Tool RAG: on small-context models send core + pinned +
+            // retrieved tools instead of every schema. No-op when the full
+            // set fits comfortably in the window.
+            let routed = crate::tool_router::route_tools(
+                &catalog,
+                &crate::tool_router::query_from_messages(&prepared.messages),
+                context_window,
+                &pinned_tools,
+            );
+            if routed.routed {
+                tracing::info!(
+                    sent_tools = routed.tools.len(),
+                    total_tools = routed.total_tools,
+                    sent_schema_tokens = routed.sent_schema_tokens,
+                    total_schema_tokens = routed.total_schema_tokens,
+                    context_window,
+                    "Tool RAG: routed tool set for small-context model"
+                );
+            }
+            let tool_defs = routed.tools;
 
             let llm_run = self.begin_child(
                 "llm_call",
@@ -538,6 +564,43 @@ impl<'a> AgenticLoop<'a> {
                         self.persist_completed_tool(messages, iterations).await;
                         continue;
                     }
+
+                    if tc.function.name == crate::tool_router::SEARCH_TOOLS_NAME {
+                        let query = args.get("query").and_then(|v| v.as_str());
+                        let names: Vec<String> = args
+                            .get("names")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let loaded =
+                            crate::tool_router::search_catalog(&tool_catalog, query, &names, 8);
+                        for name in &loaded {
+                            pinned_tools.insert(name.clone());
+                        }
+                        let result = if loaded.is_empty() {
+                            "No matching tools found in the catalog. Try different keywords."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Loaded tools (callable on the next step): {}",
+                                loaded.join(", ")
+                            )
+                        };
+                        self.finish_child(
+                            tool_run,
+                            Some(serde_json::json!({ "result": &result })),
+                            None,
+                        );
+                        messages.push_tool_result(&tc.id, result);
+                        self.persist_completed_tool(messages, iterations).await;
+                        continue;
+                    }
+                    // Sticky: anything actually called stays resident.
+                    pinned_tools.insert(tc.function.name.clone());
 
                     if let Some(ref whitelist) = self.config.allowed_tools {
                         if !whitelist.contains(&tc.function.name) {
