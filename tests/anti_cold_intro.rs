@@ -200,6 +200,7 @@ fn cfg(max_iterations: u32) -> LoopConfig {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
@@ -377,6 +378,7 @@ fn cfg_loop(max_iterations: u32, threshold: usize) -> LoopConfig {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
