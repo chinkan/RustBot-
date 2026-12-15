@@ -123,6 +123,11 @@ pub enum LoopOutcome {
         /// delivers `text`. The scheduler treats `Some` as unverified unless
         /// a fresh artifact matches (#330 / #333).
         rewritten_by_guard: Option<GuardKind>,
+        /// True when this text is a draft surfaced at a resumable stop
+        /// (iteration cap / no-progress / time limit / empty-progress),
+        /// not a clean final answer. The caller must persist a
+        /// `[CHECKPOINT]` so a later bare "resume" reconnects.
+        resumable: bool,
     },
     /// Cancelled before/at iteration boundary. `iterations` is completed LLM
     /// rounds so far (0 if cancelled before the first completion).
@@ -497,6 +502,7 @@ impl<'a> AgenticLoop<'a> {
                             text: draft,
                             iterations: iteration,
                             rewritten_by_guard: None,
+                            resumable: true,
                         });
                     }
                     return Ok(LoopOutcome::MaxIterations);
@@ -645,26 +651,38 @@ impl<'a> AgenticLoop<'a> {
                         );
                         // A resumable checkpoint / substantial draft exists:
                         // surface it instead of claiming no progress and
-                        // forcing a clarify question.
+                        // forcing a clarify question. Interactive only:
+                        // a scheduled run (publish stays fail-closed) must
+                        // never deliver a gate-held unverified draft via
+                        // this shortcut, so it stops as MaxIterations.
                         let snapshot = messages.messages_snapshot();
-                        if let Some(draft) = best_draft(&snapshot) {
-                            return Ok(LoopOutcome::FinalResponse {
-                                text: draft,
-                                iterations,
-                                rewritten_by_guard: None,
-                            });
-                        }
-                        if let Some(cp) = snapshot.iter().rev().find(|m| {
+                        let draft = best_draft(&snapshot);
+                        let checkpoint = snapshot.iter().rev().find(|m| {
                             m.content
                                 .as_ref()
                                 .map(|c| c.as_text().contains("[CHECKPOINT]"))
                                 .unwrap_or(false)
-                        }) {
+                        });
+                        if self.work_verification != Some(false)
+                            && (draft.is_some() || checkpoint.is_some())
+                        {
+                            return Ok(LoopOutcome::MaxIterations);
+                        }
+                        if let Some(draft) = draft {
+                            return Ok(LoopOutcome::FinalResponse {
+                                text: draft,
+                                iterations,
+                                rewritten_by_guard: None,
+                                resumable: true,
+                            });
+                        }
+                        if let Some(cp) = checkpoint {
                             let text = cp.content.as_ref().map(|c| c.as_text()).unwrap_or_default();
                             return Ok(LoopOutcome::FinalResponse {
                                 text: format!("Continuing from the saved checkpoint:\n{text}"),
                                 iterations,
                                 rewritten_by_guard: None,
+                                resumable: true,
                             });
                         }
                         // First hit: arm #315 post-clarify guard + nudge once so a
@@ -688,6 +706,7 @@ impl<'a> AgenticLoop<'a> {
                             text: EMPTY_PROGRESS_CLARIFY.to_string(),
                             iterations,
                             rewritten_by_guard: None,
+                            resumable: false,
                         });
                     }
                     continue;
@@ -698,6 +717,7 @@ impl<'a> AgenticLoop<'a> {
                         text: "I'm having trouble processing that. Please try again.".to_string(),
                         iterations,
                         rewritten_by_guard: None,
+                        resumable: false,
                     });
                 }
                 continue;
@@ -724,6 +744,7 @@ impl<'a> AgenticLoop<'a> {
                             ),
                             iterations,
                             rewritten_by_guard: None,
+                            resumable: false,
                         });
                     }
                     // Push the assistant tool_calls, then nudge results (do not re-execute).
@@ -1061,6 +1082,7 @@ impl<'a> AgenticLoop<'a> {
                     text,
                     iterations,
                     rewritten_by_guard,
+                    resumable: false,
                 });
             }
 
@@ -1073,6 +1095,7 @@ impl<'a> AgenticLoop<'a> {
                     text: draft,
                     iterations: total_cap,
                     rewritten_by_guard: None,
+                    resumable: true,
                 });
             }
         }
@@ -1767,11 +1790,39 @@ mod tests {
         run_enforced_turn_auto(messages, scheduled, max_iterations, 0, responses).await
     }
 
+    async fn run_enforced_turn_loop_detection(
+        messages: Vec<ChatMessage>,
+        scheduled: bool,
+        max_iterations: u32,
+        responses: Vec<(Option<&str>, String)>,
+    ) -> (LoopOutcome, usize) {
+        run_enforced_turn_inner(messages, scheduled, max_iterations, 0, true, responses).await
+    }
+
     async fn run_enforced_turn_auto(
         messages: Vec<ChatMessage>,
         scheduled: bool,
         max_iterations: u32,
         auto_continue_segments: u32,
+        responses: Vec<(Option<&str>, String)>,
+    ) -> (LoopOutcome, usize) {
+        run_enforced_turn_inner(
+            messages,
+            scheduled,
+            max_iterations,
+            auto_continue_segments,
+            false,
+            responses,
+        )
+        .await
+    }
+
+    async fn run_enforced_turn_inner(
+        messages: Vec<ChatMessage>,
+        scheduled: bool,
+        max_iterations: u32,
+        auto_continue_segments: u32,
+        loop_detection: bool,
         responses: Vec<(Option<&str>, String)>,
     ) -> (LoopOutcome, usize) {
         let server = MockServer::start().await;
@@ -1797,6 +1848,7 @@ mod tests {
         let mut config = test_loop_config();
         config.max_iterations = max_iterations;
         config.auto_continue_segments = auto_continue_segments;
+        config.loop_detection_enabled = loop_detection;
         let sender = NopSender;
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_for_handler = Arc::clone(&hits);
@@ -2061,5 +2113,67 @@ mod tests {
             matches!(outcome, LoopOutcome::MaxIterations),
             "repeated same-db checks must not auto-continue, got {outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_publish_empty_progress_never_delivers_unverified_draft() {
+        // Gate holds a long publish draft; model then goes empty.
+        // Empty-progress must not ship the unverified draft (fail-closed).
+        let draft = format!(
+            "Publish report: posted id 9. {}",
+            "Evidence and details for the scheduled publish run. ".repeat(8)
+        );
+        assert!(draft.chars().count() >= 200);
+        let messages = vec![
+            user_msg("publish the threads post"),
+            assistant_tool("c1", "mcp_threads_schedule_post", "{}"),
+            tool_msg("c1", "posted id 9"),
+        ];
+        let (outcome, _) = run_enforced_turn_loop_detection(
+            messages,
+            true,
+            10,
+            vec![
+                (Some("Work verification"), llm_text("")),
+                (None, llm_text(&draft)),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(outcome, LoopOutcome::MaxIterations),
+            "scheduled publish empty-progress must stay fail-closed, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_empty_progress_draft_is_resumable() {
+        let draft = format!(
+            "Report: jobs failed. {}",
+            "Root cause is the ollama context length. ".repeat(8)
+        );
+        let messages = vec![
+            user_msg("check last night schedule jobs"),
+            assistant_tool("c1", "execute_command", r#"{"command":"cat rustfox.db"}"#),
+            tool_msg("c1", "cron_runs: ollama context error"),
+        ];
+        let (outcome, _) = run_enforced_turn_loop_detection(
+            messages,
+            false,
+            10,
+            vec![
+                (Some("Work verification"), llm_text("")),
+                (None, llm_text(&draft)),
+            ],
+        )
+        .await;
+        match outcome {
+            LoopOutcome::FinalResponse {
+                text, resumable, ..
+            } => {
+                assert!(text.contains("jobs failed"), "{text}");
+                assert!(resumable, "draft stop must persist a checkpoint");
+            }
+            other => panic!("expected resumable draft, got {other:?}"),
+        }
     }
 }

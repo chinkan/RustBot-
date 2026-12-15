@@ -273,6 +273,7 @@ async fn guard_rejects_cold_intro_then_accepts_regen() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "收到，我而家跟進 cron。");
@@ -308,6 +309,7 @@ async fn guard_rewrites_when_regen_still_cold() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert_eq!(rewritten_by_guard, Some(GuardKind::ColdIntroClarify));
             assert_eq!(text, COLD_INTRO_CLARIFY_REWRITE);
@@ -329,6 +331,7 @@ async fn first_turn_allows_cold_intro() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, cold);
@@ -353,6 +356,7 @@ async fn normal_short_reply_not_rejected() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "Got it — I'll pick up the cron item.");

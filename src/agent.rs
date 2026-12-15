@@ -238,23 +238,47 @@ pub fn resume_instruction(history: &[ChatMessage], incoming_text: &str) -> Optio
     if !is_resume_phrase(incoming_text) {
         return None;
     }
-    let cap_idx = history.iter().rposition(|m| {
-        m.role == "assistant"
-            && m.content
-                .as_ref()
-                .map(|c| {
-                    let t = c.as_text();
-                    t.contains("maximum number of tool call iterations")
-                        || t.contains("Reached max iterations")
-                })
-                .unwrap_or(false)
+    // Anchor on the latest resumable stop: a persisted [CHECKPOINT]
+    // (written for cap / no-progress / time-limit draft stops) or the
+    // legacy cap-failure assistant text. A draft surfaced at the cap
+    // contains neither cap phrase, so checkpoint recognition is what
+    // reconnects bare "resume" when findings exist.
+    let anchor_idx = history.iter().rposition(|m| {
+        m.content
+            .as_ref()
+            .map(|c| {
+                let t = c.as_text();
+                t.contains("[CHECKPOINT]")
+                    || (m.role == "assistant"
+                        && (t.contains("maximum number of tool call iterations")
+                            || t.contains("Reached max iterations")))
+            })
+            .unwrap_or(false)
     })?;
-    let task = history[..cap_idx]
+    // A newer user task after the checkpoint supersedes it: do not
+    // resurrect stale work on a later bare "resume".
+    if history[anchor_idx + 1..].iter().any(|m| {
+        m.role == "user"
+            && !is_resume_phrase(&m.content.as_ref().map(|c| c.as_text()).unwrap_or_default())
+            && !m
+                .content
+                .as_ref()
+                .map(|c| c.as_text().starts_with("[System]"))
+                .unwrap_or(false)
+    }) {
+        return None;
+    }
+    let task = history[..=anchor_idx]
         .iter()
         .rev()
         .find(|m| {
             m.role == "user"
                 && !is_resume_phrase(&m.content.as_ref().map(|c| c.as_text()).unwrap_or_default())
+                && !m
+                    .content
+                    .as_ref()
+                    .map(|c| c.as_text().starts_with("[System]"))
+                    .unwrap_or(false)
         })
         .and_then(|m| m.content.as_ref().map(|c| c.as_text()))?;
     let checkpoint = history
@@ -269,7 +293,7 @@ pub fn resume_instruction(history: &[ChatMessage], incoming_text: &str) -> Optio
         .and_then(|m| m.content.as_ref().map(|c| c.as_text()))
         .unwrap_or_default();
     Some(format!(
-        "[System] The user said resume after the previous run hit its iteration cap. Continue this task: {task}\n{checkpoint}\nUse the checkpoint draft/evidence above. Do not ask for clarification and do not restart discovery from scratch; re-check only what is missing, then give the final answer."
+        "[System] The user said resume after the previous run stopped before a clean final answer. Continue this task: {task}\n{checkpoint}\nUse the checkpoint draft/evidence above. Do not ask for clarification and do not restart discovery from scratch; re-check only what is missing, then give the final answer."
     ))
 }
 
@@ -1754,11 +1778,12 @@ impl Agent {
             )
             .await;
 
-        let (text, stop, transcript, rewritten_by_guard) = match outcome {
+        let (text, stop, transcript, rewritten_by_guard, resumable) = match outcome {
             Ok(crate::loop_runner::LoopOutcome::FinalResponse {
                 text: final_content,
                 iterations,
                 rewritten_by_guard,
+                resumable,
             }) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
                     id: chain_run_id,
@@ -1777,11 +1802,19 @@ impl Agent {
                     },
                     &container,
                 );
+                let final_content = if resumable {
+                    format!(
+                        "{final_content}\n\n[Stopped before final verification. Say resume to continue from here.]"
+                    )
+                } else {
+                    final_content
+                };
                 (
                     final_content,
                     RunStop::FinalResponse,
                     transcript,
                     rewritten_by_guard,
+                    resumable,
                 )
             }
             Ok(crate::loop_runner::LoopOutcome::Cancelled { iterations }) => {
@@ -1807,6 +1840,7 @@ impl Agent {
                     RunStop::Cancelled,
                     transcript,
                     None,
+                    false,
                 )
             }
             Ok(crate::loop_runner::LoopOutcome::MaxIterations) => {
@@ -1860,7 +1894,7 @@ impl Agent {
                 } else {
                     cap_text
                 };
-                (text, RunStop::MaxIterations, transcript, None)
+                (text, RunStop::MaxIterations, transcript, None, true)
             }
             Err(e) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
@@ -1888,7 +1922,7 @@ impl Agent {
         // persist this turn onto the interactive conversation (ADR-0059).
         // A background job's final row is written by the runner after CAS.
         if incoming.schedule_id.is_none() && background_id.is_none() {
-            if stop == RunStop::MaxIterations {
+            if stop == RunStop::MaxIterations || resumable {
                 // Persist findings/checkpoint into conversation history:
                 // tool traffic is not saved, so without this a later
                 // "resume" sees only chat turns + the cap failure and
@@ -2146,6 +2180,7 @@ impl Agent {
                 text: final_content,
                 iterations,
                 rewritten_by_guard,
+                resumable: _,
             }) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
                     id: chain_run_id,
@@ -4888,5 +4923,40 @@ mod tests {
         assert!(instruction.contains("jobs failed ollama context"));
         assert!(instruction.contains("Do not ask for clarification"));
         assert!(resume_instruction(&history, "what is the weather").is_none());
+    }
+
+    #[test]
+    fn resume_after_draft_checkpoint_without_cap_phrase_reconnects() {
+        let msg = |role: &str, text: &str| ChatMessage {
+            role: role.to_string(),
+            content: Some(MessageContent::from_text(text.to_string())),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        // Cap stop that surfaced a draft: no cap phrase anywhere.
+        let history = vec![
+            msg("user", "can you help me to check last night schedule jobs?"),
+            msg(
+                "system",
+                "[CHECKPOINT]\nOriginal task: check last night schedule jobs. Best draft: jobs failed ollama context.",
+            ),
+            msg(
+                "assistant",
+                "Report: jobs failed, root cause ollama context.\n\n[Stopped before final verification. Say resume to continue from here.]",
+            ),
+        ];
+        let instruction = resume_instruction(&history, "resume").expect("resume instruction");
+        assert!(instruction.contains("check last night schedule jobs"));
+        assert!(instruction.contains("jobs failed ollama context"));
+        assert!(instruction.contains("Do not ask for clarification"));
+        // A newer task supersedes the checkpoint.
+        let mut stale = history.clone();
+        stale.push(msg("user", "what is the weather tomorrow?"));
+        stale.push(msg("assistant", "Sunny."));
+        assert!(resume_instruction(&stale, "resume").is_none());
+        // Normal final answer with no checkpoint: no spurious resume.
+        let normal = vec![msg("user", "hi"), msg("assistant", "Hello, all done.")];
+        assert!(resume_instruction(&normal, "resume").is_none());
     }
 }
